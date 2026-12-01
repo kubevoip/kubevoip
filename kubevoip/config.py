@@ -16,3 +16,4 @@ DEFAULT_RTPENGINE_IMAGE = os.getenv(
     "KUBEVOIP_RTPENGINE_IMAGE", "ghcr.io/kubevoip/kubevoip-rtpengine:v0.5.0"
 )
 MAX_PLATFORM_RTP_PORTS = 2000
+USER_NAMESPACES = os.getenv("KUBEVOIP_USER_NAMESPACES", "false").lower() == "true"

@@ -1,3 +1,6 @@
+import pytest
+from kubevoip import config
+from kubevoip.controller import InvalidSpecError
 from kubevoip.models import AsteriskPoolSpec, MediaRelaySpec, SIPGatewaySpec
 from kubevoip.platform_controller import resolve_external_address
 from kubevoip.platform_resources import (
@@ -180,3 +183,79 @@ def test_asterisk_pool_mounts_voicemail_odbc_config():
     assert container["envFrom"] == [{"secretRef": {"name": "db"}}]
     assert {"name": "POD_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}} in container["env"]
     assert {"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}} in container["env"]
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_runtime_user_namespaces(monkeypatch, enabled):
+    monkeypatch.setattr(config, "USER_NAMESPACES", enabled)
+
+    relay_spec = MediaRelaySpec.model_validate(
+        {
+            "networkProfileRef": {"name": "public"},
+            "media": {"start": 20000, "end": 20003},
+        }
+    )
+
+    gateway_spec = SIPGatewaySpec.model_validate(
+        {
+            "databaseSecretRef": {"name": "db"},
+            "networkProfileRef": {"name": "public"},
+            "mediaRelayRef": {"name": "home"},
+        }
+    )
+
+    resources = [
+        *build_media_relay_resources(
+            "home", "test", OWNER, relay_spec, ["one.example"]
+        ),
+        *build_gateway_resources(
+            "home",
+            "test",
+            {**OWNER, "kind": "SIPGateway"},
+            gateway_spec,
+            "198.51.100.10",
+            "10.0.0.10",
+            ["udp:rtpengine:2223"],
+        ),
+        *build_asterisk_pool_resources(
+            "apps",
+            "test",
+            {**OWNER, "kind": "AsteriskPool"},
+            AsteriskPoolSpec(replicas=1),
+        ),
+    ]
+
+    expected_uids = {
+        "kamailio": 10001,
+        "rtpengine": 10002,
+        "asterisk": 1000,
+    }
+
+    workloads = [
+        resource
+        for resource in resources
+        if resource["kind"] in {"Deployment", "StatefulSet"}
+    ]
+
+    assert len(workloads) == 3
+
+    for workload in workloads:
+        pod = workload["spec"]["template"]["spec"]
+        container = pod["containers"][0]
+
+        if not enabled:
+            assert "hostUsers" not in pod
+            assert "securityContext" not in pod
+            continue
+
+        assert pod["hostUsers"] is False
+        assert pod["securityContext"]["runAsUser"] == (
+            expected_uids[container["name"]]
+        )
+        assert pod["securityContext"]["runAsNonRoot"] is True
+        assert container["securityContext"] == {
+            "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]},
+        }
+
+        if container["name"] == "asterisk":
+            assert pod["securityContext"]["runAsGroup"] == 1000

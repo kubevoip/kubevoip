@@ -3,6 +3,8 @@
 import base64
 from typing import Any
 
+from kubevoip import config
+from kubevoip.controller import InvalidSpecError
 from kubevoip.models import AsteriskPoolSpec, MediaRelaySpec, SIPGatewaySpec
 from kubevoip.platform_render import render_kamailio_config, render_worker_configs, stable_hash
 
@@ -78,6 +80,10 @@ def build_media_relay_services(
     owner: dict[str, Any],
     spec: MediaRelaySpec,
 ) -> list[dict[str, Any]]:
+    if config.USER_NAMESPACES and spec.network.mode == "HostNetwork":
+        raise InvalidSpecError(
+            "HostNetwork mode is incompatible with pod user namespaces"
+        )
     services = []
     for index, (start, end) in enumerate(partition_range(spec.media.start, spec.media.end, spec.replicas)):
         instance = f"{name}-{index}"
@@ -166,6 +172,7 @@ exec rtpengine --foreground --log-stderr --table=-1 \
                 },
             },
         }
+        configure_user_namespace(deployment, uid=10002)
         resources.extend([service, deployment])
     return resources
 
@@ -243,6 +250,11 @@ def build_asterisk_pool_resources(
             },
         },
     }
+    configure_user_namespace(
+        statefulset,
+        uid=1000,
+        gid=1000,
+    )
     return [secret, service, headless, statefulset]
 
 
@@ -312,4 +324,41 @@ def build_gateway_resources(
             },
         },
     }
+    configure_user_namespace(deployment, uid=10001)
     return [configmap, service, deployment]
+
+def configure_user_namespace(
+    workload: dict[str, Any],
+    uid: int,
+    gid: int | None = None,
+) -> None:
+    if not config.USER_NAMESPACES:
+        return
+
+    pod_spec = workload["spec"]["template"]["spec"]
+
+    pod_spec["hostUsers"] = False
+
+    security_context = pod_spec.setdefault("securityContext", {})
+    security_context.update(
+        {
+            "runAsUser": uid,
+            "runAsNonRoot": True,
+            "seccompProfile": {
+                "type": "RuntimeDefault",
+            },
+        }
+    )
+
+    if gid is not None:
+        security_context["runAsGroup"] = gid
+
+    for container in pod_spec["containers"]:
+        container.setdefault("securityContext", {}).update(
+            {
+                "allowPrivilegeEscalation": False,
+                "capabilities": {
+                    "drop": ["ALL"],
+                },
+            }
+        )
